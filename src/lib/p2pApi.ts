@@ -136,9 +136,14 @@ function bi2xusdRawOrZero(value:string|number):bigint{
 	const text=typeof value==="number"?value.toFixed(6).replace(/\.?0+$/,""):value;
 	try{return BigInt(parseBI2XUSDAmount(text))}catch{return 0n}
 }
-export function formatFiat(value:string|number,currency="INR"):string{
+function formatCurrency(value:string|number,currency:string,maxDigits:number):string{
 	const amount=Number(value);
-	try{return new Intl.NumberFormat(currency==="INR"?"en-IN":"en-US",{style:"currency",currency,minimumFractionDigits:2,maximumFractionDigits:2}).format(amount)}
+	try{return new Intl.NumberFormat(currency==="INR"?"en-IN":"en-US",{style:"currency",currency,minimumFractionDigits:2,maximumFractionDigits:maxDigits}).format(amount)}
 	catch{return `${currency} ${Number.isFinite(amount)?amount.toFixed(2):value}`}
 }
+// Money amounts (order totals, limits): always two decimals.
+export function formatFiat(value:string|number,currency="INR"):string{return formatCurrency(value,currency,2)}
+// Unit prices: up to four decimals, so a low-value currency like GBP shows
+// £0.7951 rather than rounding the price to £0.80.
+export function formatFiatPrice(value:string|number,currency="INR"):string{return formatCurrency(value,currency,4)}
 export const formatINR=(value:string|number)=>formatFiat(value,"INR");

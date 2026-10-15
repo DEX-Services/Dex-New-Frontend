@@ -6,7 +6,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { getAdminP2PPriceHistory, getAdminP2PPrices, setAdminP2PPrice, type AdminP2PPrice } from "@/lib/adminApi";
-import { formatFiat } from "@/lib/p2pApi";
+import { formatFiat, formatFiatPrice } from "@/lib/p2pApi";
 import { useP2PCatalog } from "@/lib/p2pCatalog";
 
 // A change bigger than this asks for confirmation first — a misplaced decimal
@@ -51,7 +51,7 @@ export default function AdminP2PPrices() {
     if (!/^\d+(\.\d{1,8})?$/.test(draft) || !(next > 0)) { setError(`Enter a positive price for ${currency} (up to 8 decimals).`); return; }
     if (current > 0) {
       const change = Math.abs((next - current) / current) * 100;
-      if (change > CONFIRM_CHANGE_PCT && !window.confirm(`This changes the ${currency} price by ${change.toFixed(1)}% (${formatFiat(current, currency)} → ${formatFiat(next, currency)}). Continue?`)) return;
+      if (change > CONFIRM_CHANGE_PCT && !window.confirm(`This changes the ${currency} price by ${change.toFixed(1)}% (${formatFiatPrice(current, currency)} → ${formatFiatPrice(next, currency)}). Continue?`)) return;
     }
     try {
       setSaving(currency); setError(""); setNotice("");
@@ -88,7 +88,7 @@ export default function AdminP2PPrices() {
           return <tr key={currency} className="border-b last:border-0">
             <td className="p-3 font-medium">{nameOf(currency)}</td>
             <td className="p-3 font-mono">{currency}</td>
-            {assets.map(a => { const p = byPair.get(`${a}:${currency}`); return <td key={a} className="p-3 font-mono">{p ? formatFiat(p.price, currency) : <span className="text-muted-foreground">not set</span>}</td>; })}
+            {assets.map(a => { const p = byPair.get(`${a}:${currency}`); return <td key={a} className="p-3 font-mono">{p ? formatFiatPrice(p.price, currency) : <span className="text-muted-foreground">not set</span>}</td>; })}
             <td className="p-3 text-muted-foreground">{ref?.priceDate ?? "—"}{mixed && <span className="ml-2 text-xs text-warning">assets differ</span>}</td>
             <td className="p-3"><Input aria-label={`New ${currency} price`} className="h-9 w-36" inputMode="decimal" placeholder={ref ? String(Number(ref.price)) : "0.00"} value={drafts[currency] ?? ""} onChange={event => setDrafts(d => ({ ...d, [currency]: event.target.value }))} onKeyDown={event => { if (event.key === "Enter") void save(currency); }} /></td>
             <td className="p-3"><div className="flex justify-end gap-2"><Button size="sm" disabled={saving === currency || !(drafts[currency] ?? "").trim()} onClick={() => void save(currency)}>{saving === currency ? "Saving…" : "Set price"}</Button><Button size="sm" variant="outline" aria-label={`${currency} price history`} onClick={() => void openHistory(currency)}><History className="h-4 w-4" /></Button></div></td>
@@ -98,7 +98,7 @@ export default function AdminP2PPrices() {
     </Card>}
     <Dialog open={!!history} onOpenChange={open => !open && setHistory(null)}>
       <DialogContent className="max-w-md"><DialogHeader><DialogTitle>{history?.currency} price history</DialogTitle><DialogDescription>Latest changes for {assets[0] ?? "BI2XUSD"}, newest first.</DialogDescription></DialogHeader>
-        <div className="max-h-80 space-y-1 overflow-y-auto text-sm">{history?.rows.length === 0 ? <p className="text-muted-foreground">No history.</p> : history?.rows.map(row => <div key={`${row.priceDate}-${row.createdAt}`} className="flex justify-between border-b py-1.5 last:border-0"><span className="text-muted-foreground">{row.priceDate}</span><span className="font-mono">{formatFiat(row.price, row.fiatCurrency)}</span></div>)}</div>
+        <div className="max-h-80 space-y-1 overflow-y-auto text-sm">{history?.rows.length === 0 ? <p className="text-muted-foreground">No history.</p> : history?.rows.map(row => <div key={`${row.priceDate}-${row.createdAt}`} className="flex justify-between border-b py-1.5 last:border-0"><span className="text-muted-foreground">{row.priceDate}</span><span className="font-mono">{formatFiatPrice(row.price, row.fiatCurrency)}</span></div>)}</div>
       </DialogContent>
     </Dialog>
   </main></AdminLayout>;
