@@ -36,26 +36,20 @@ export function isDepositAllowed(asset: string, chain: string): boolean {
 // isDepositLive: of the allowed (asset, chain) combinations above, which one
 // this build can actually submit a real on-chain deposit for right now.
 //
-// Only ONE combination is real: USDC on Avalanche, via the deployed
-// DexVault contract + Dex-Backend's chain.Listener (see internal/chain).
-// Every other allowed combination — including BI2XUSD/BI2X on Avalanche
-// itself — has no deployed contract or listener behind it yet.
+// USDC and USDT on Avalanche are both real: the deployed DexVault contract
+// has both token addresses registered via its owner-only setSupportedToken
+// call (confirmed directly on-chain via supportedTokens(address) — see
+// dex-contracts/scripts/registerDepositTokens.js, which performed that
+// registration), and Dex-Backend's chain.Listener reads the real deposited
+// token from each Deposit event instead of hardcoding one (see its
+// DepositTokenLabels). Every other allowed combination — including
+// BI2XUSD/BI2X on Avalanche itself — has no deployed contract/listener
+// path behind it yet.
 //
-// USDT on Avalanche specifically: Dex-Backend's listener and
-// DexVault.depositToken itself both now support it in principle (as of
-// the chain-listener token-labeling fix), and a real USDT test token
-// address is configured (VITE_USDT_ADDRESS) — but the deployed DexVault
-// contract's own supportedTokens(usdtAddress) still returns false
-// on-chain (confirmed directly via eth_call), so depositToken would
-// revert "token not supported" if submitted. Flip this to true only
-// once the vault owner has actually called
-// setSupportedToken(usdtAddress, true) on-chain — that's a real
-// transaction nothing in this codebase can submit on its own.
-//
-// Keeping this as a single pair-level check (not a per-chain flag) means
-// turning on the next real combination later — say BI2XUSD on Avalanche,
-// once a BI2XUSD-specific vault path exists — is adding one line here, not
+// Keeping this as a pair-level check (not a per-chain flag) means turning
+// on the next real combination later — say BI2XUSD on Avalanche, once a
+// BI2XUSD-specific vault path exists — is adding one line here, not
 // restructuring this function's shape.
 export function isDepositLive(asset: string, chain: string): boolean {
-  return asset === "USDC" && chain === "AVAX";
+  return (asset === "USDC" || asset === "USDT") && chain === "AVAX";
 }
