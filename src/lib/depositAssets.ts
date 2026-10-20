@@ -38,11 +38,19 @@ export function isDepositAllowed(asset: string, chain: string): boolean {
 //
 // Only ONE combination is real: USDC on Avalanche, via the deployed
 // DexVault contract + Dex-Backend's chain.Listener (see internal/chain).
-// Every other allowed combination — including BI2XUSD/BI2X/USDT on Avalanche
-// itself — has no deployed contract or listener behind it yet: DexVault
-// only exposes depositToken for USDC, and nothing watches for any other
-// asset's Deposit event on any chain. So "the chain is Avalanche" alone
-// does NOT make a combination live; only this exact pair does.
+// Every other allowed combination — including BI2XUSD/BI2X on Avalanche
+// itself — has no deployed contract or listener behind it yet.
+//
+// USDT on Avalanche specifically: Dex-Backend's listener and
+// DexVault.depositToken itself both now support it in principle (as of
+// the chain-listener token-labeling fix), and a real USDT test token
+// address is configured (VITE_USDT_ADDRESS) — but the deployed DexVault
+// contract's own supportedTokens(usdtAddress) still returns false
+// on-chain (confirmed directly via eth_call), so depositToken would
+// revert "token not supported" if submitted. Flip this to true only
+// once the vault owner has actually called
+// setSupportedToken(usdtAddress, true) on-chain — that's a real
+// transaction nothing in this codebase can submit on its own.
 //
 // Keeping this as a single pair-level check (not a per-chain flag) means
 // turning on the next real combination later — say BI2XUSD on Avalanche,
