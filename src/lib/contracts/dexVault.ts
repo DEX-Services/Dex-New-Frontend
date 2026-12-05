@@ -36,6 +36,7 @@ export const DEX_VAULT_ABI = [
     name: "Deposit",
     inputs: [
       { name: "user", type: "address", indexed: true },
+      { name: "token", type: "address", indexed: true },
       { name: "amount", type: "uint256", indexed: false },
       { name: "timestamp", type: "uint256", indexed: false },
     ],
