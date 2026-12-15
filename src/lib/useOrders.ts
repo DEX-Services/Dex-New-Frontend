@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { submitOrder, cancelOrder, getOrders, SubmitOrderParams } from "./apiClient";
 import { wsClient, WSEvent } from "./wsClient";
-import { submitWithIntent } from "./orderIntent";
+import { cancelAndReplace, submitWithIntent, type IntentOptions } from "./orderIntent";
 import { wallet } from "./useWallet";
 import { usePollingResource } from "./usePollingResource";
 
@@ -140,12 +140,14 @@ export function useOrders(account: string) {
   }, [triggerRefetch]);
 
   const place = useCallback(
-    async (p: Omit<SubmitOrderParams, "account">) => {
+    async (p: Omit<SubmitOrderParams, "account">, opts: IntentOptions = {}) => {
       // Same payload retried after an uncertain failure reuses the client
       // order ID, so the engine replays the original outcome instead of
       // placing a second order.
-      const res = await submitWithIntent({ kind: "place", account, ...p }, (clientOrderId) =>
-        submitOrder({ ...p, account, clientOrderId }),
+      const res = await submitWithIntent(
+        { kind: "place", account, ...p },
+        (clientOrderId) => submitOrder({ ...p, account, clientOrderId }),
+        opts,
       );
       if (!TERMINAL.has(res.status)) {
         ordersRef.current.set(res.orderId, {
@@ -190,9 +192,11 @@ export function useOrders(account: string) {
     // OpenOrder, which forced every caller to supply filled/status values
     // that mean nothing here (e.g. Order History rows, which don't carry an
     // OpenOrder at all). Narrowed to what this function actually uses.
-    async (o: Pick<OpenOrder, "id" | "symbol" | "market" | "side">, next: { price?: string; qty: string }) => {
-      await cancelOrder(o.symbol, o.market, o.id);
-      if (ordersRef.current.delete(o.id)) publish();
+    async (
+      o: Pick<OpenOrder, "id" | "symbol" | "market" | "side">,
+      next: { price?: string; qty: string },
+      opts: IntentOptions = {},
+    ) => {
       const fields = {
         symbol: o.symbol,
         market: o.market,
@@ -201,8 +205,17 @@ export function useOrders(account: string) {
         qty: next.qty,
         price: next.price,
       };
-      const res = await submitWithIntent({ kind: "modify", cancelled: o.id, account, ...fields }, (clientOrderId) =>
-        submitOrder({ account, ...fields, clientOrderId }),
+      // Cancel runs at most once per order; the replacement is retried with
+      // the same ID. See cancelAndReplace in orderIntent.ts.
+      const res = await cancelAndReplace(
+        o.id,
+        { kind: "modify", cancelled: o.id, account, ...fields },
+        async () => {
+          await cancelOrder(o.symbol, o.market, o.id);
+          if (ordersRef.current.delete(o.id)) publish();
+        },
+        (clientOrderId) => submitOrder({ account, ...fields, clientOrderId }),
+        opts,
       );
       if (!TERMINAL.has(res.status)) {
         ordersRef.current.set(res.orderId, {

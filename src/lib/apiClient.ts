@@ -26,10 +26,14 @@ export class ApiError extends Error {
   /** Seconds the server asked us to wait before retrying (from Retry-After). */
   retryAfter?: number;
 
-  constructor(status: number, message: string, retryAfter?: number) {
+  /** Stable machine-readable code from the JSON body `{"code": ...}`, if any. */
+  code?: string;
+
+  constructor(status: number, message: string, retryAfter?: number, code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = code;
     // status === 0 is our sentinel for "the fetch itself threw" (offline / DNS /
     // CORS), which is always worth retrying.
     this.retryable = status === 0 || status >= 500;
@@ -106,7 +110,14 @@ async function doFetch<T>(baseURL: string, path: string, opts?: RequestInit, inc
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     const message = text || `${res.status} ${res.statusText}`;
-    const err = new ApiError(res.status, message, parseRetryAfter(res));
+    let code: string | undefined;
+    try {
+      const parsed = JSON.parse(text) as { code?: unknown };
+      if (typeof parsed?.code === "string") code = parsed.code;
+    } catch {
+      // Non-JSON error bodies carry no code.
+    }
+    const err = new ApiError(res.status, message, parseRetryAfter(res), code);
     if (err.isAuthError) {
       // Session expired or was revoked server-side: drop the stale token and
       // let the app react (redirect to login) exactly once.
