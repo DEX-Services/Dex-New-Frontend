@@ -427,7 +427,7 @@ export async function cancelAndReplace<T>(
       await cancel();
     } catch (err) {
       if (err instanceof ApiError && err.code === ERR_NOT_OPEN) removeEntry(cancelKey);
-      else settleFailure(cancelKey, base, err);
+      else settleFailure(cancelKey, base, err, own !== undefined);
       throw err;
     }
     writeEntry(cancelKey, { ...base, state: "cancelled" });

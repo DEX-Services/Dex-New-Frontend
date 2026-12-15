@@ -308,6 +308,19 @@ describe("cancelAndReplace", () => {
     expect(ids[0]).toBe(ids[1]);
   });
 
+  it("keeps a lost cancel unresolved when the retry is proven rejected", async () => {
+    const { lib, api } = await tab();
+    const cancel = vi.fn()
+      .mockRejectedValueOnce(new api.ApiError(0, "lost"))
+      .mockRejectedValueOnce(new api.ApiError(403, "not your order"));
+    const replace = vi.fn(async () => "replaced");
+    await expect(lib.cancelAndReplace("o1", fp, cancel, replace)).rejects.toBeInstanceOf(api.ApiError);
+    await expect(lib.cancelAndReplace("o1", fp, cancel, replace, { retry: true })).rejects.toBeInstanceOf(api.ApiError);
+    expect(replace).not.toHaveBeenCalled();
+    expect(lib.listUnresolvedIntents()).toEqual([expect.objectContaining({ id: "o1" })]);
+    await expect(lib.cancelAndReplace("o1", fp, cancel, replace)).rejects.toBeInstanceOf(lib.IntentUnresolvedError);
+  });
+
   it("places no replacement when the order is no longer open (already filled)", async () => {
     const { lib, api } = await tab();
     const cancel = vi.fn(async () => { throw new api.ApiError(404, "order not open", undefined, "order_not_open"); });
