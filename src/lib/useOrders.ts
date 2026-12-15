@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { submitOrder, cancelOrder, getOrders, SubmitOrderParams } from "./apiClient";
 import { wsClient, WSEvent } from "./wsClient";
+import { submitWithIntent } from "./orderIntent";
 import { wallet } from "./useWallet";
 import { usePollingResource } from "./usePollingResource";
 
@@ -140,7 +141,12 @@ export function useOrders(account: string) {
 
   const place = useCallback(
     async (p: Omit<SubmitOrderParams, "account">) => {
-      const res = await submitOrder({ ...p, account });
+      // Same payload retried after an uncertain failure reuses the client
+      // order ID, so the engine replays the original outcome instead of
+      // placing a second order.
+      const res = await submitWithIntent({ kind: "place", account, ...p }, (clientOrderId) =>
+        submitOrder({ ...p, account, clientOrderId }),
+      );
       if (!TERMINAL.has(res.status)) {
         ordersRef.current.set(res.orderId, {
           id: res.orderId,
@@ -187,15 +193,17 @@ export function useOrders(account: string) {
     async (o: Pick<OpenOrder, "id" | "symbol" | "market" | "side">, next: { price?: string; qty: string }) => {
       await cancelOrder(o.symbol, o.market, o.id);
       if (ordersRef.current.delete(o.id)) publish();
-      const res = await submitOrder({
-        account,
+      const fields = {
         symbol: o.symbol,
         market: o.market,
         side: o.side,
-        type: next.price ? "LIMIT" : "MARKET",
+        type: next.price ? ("LIMIT" as const) : ("MARKET" as const),
         qty: next.qty,
         price: next.price,
-      });
+      };
+      const res = await submitWithIntent({ kind: "modify", cancelled: o.id, account, ...fields }, (clientOrderId) =>
+        submitOrder({ account, ...fields, clientOrderId }),
+      );
       if (!TERMINAL.has(res.status)) {
         ordersRef.current.set(res.orderId, {
           id: res.orderId,
