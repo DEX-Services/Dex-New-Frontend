@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { submitOrder, cancelOrder, getOrders, SubmitOrderParams } from "./apiClient";
 import { wsClient, WSEvent } from "./wsClient";
-import { cancelAndReplace, submitWithIntent, type IntentOptions } from "./orderIntent";
+import {
+  cancelAndReplace,
+  dismissIntent,
+  isRetryable,
+  listUnresolvedIntents,
+  subscribeIntents,
+  submitWithIntent,
+  IntentStorageError,
+  type IntentOptions,
+  type UnresolvedIntent,
+} from "./orderIntent";
 import { wallet } from "./useWallet";
 import { usePollingResource } from "./usePollingResource";
 
@@ -236,5 +246,47 @@ export function useOrders(account: string) {
     [account, publish]
   );
 
-  return { orders, place, cancel, modify, refetch };
+  // Unresolved order intents in this browser, kept current across tabs.
+  const [unresolved, setUnresolved] = useState<UnresolvedIntent[]>([]);
+  const [unresolvedError, setUnresolvedError] = useState<string | null>(null);
+  useEffect(() => {
+    const load = () => {
+      try {
+        setUnresolved(listUnresolvedIntents());
+        setUnresolvedError(null);
+      } catch (e) {
+        setUnresolved([]);
+        setUnresolvedError(e instanceof IntentStorageError ? e.message : "Could not read unresolved orders.");
+      }
+    };
+    load();
+    return subscribeIntents(load);
+  }, []);
+
+  // Re-sends an unresolved intent with its stored payload and stored ID.
+  // Conflicts and legacy/unreadable entries are not retryable.
+  const retryUnresolved = useCallback(
+    async (i: UnresolvedIntent) => {
+      if (!isRetryable(i)) throw new Error("This order cannot be retried. Check open orders, then dismiss it.");
+      const fp = i.fingerprint as Record<string, unknown>;
+      if (fp.account !== account) throw new Error("This unresolved order belongs to a different account.");
+      if (i.kind === "place") {
+        const { kind: _kind, account: _account, ...p } = fp;
+        return place(p as Omit<SubmitOrderParams, "account">, { retry: true });
+      }
+      return modify(
+        { id: String(fp.cancelled), symbol: String(fp.symbol), market: String(fp.market), side: fp.side as OpenOrder["side"] },
+        { price: fp.price as string | undefined, qty: String(fp.qty) },
+        { retry: true },
+      );
+    },
+    [account, place, modify],
+  );
+
+  // Removes an unresolved entry. Only call after checking open orders.
+  const dismissUnresolved = useCallback(async (i: UnresolvedIntent) => {
+    await dismissIntent(i.key);
+  }, []);
+
+  return { orders, place, cancel, modify, refetch, unresolved, unresolvedError, retryUnresolved, dismissUnresolved };
 }

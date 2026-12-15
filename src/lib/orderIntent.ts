@@ -2,20 +2,29 @@ import { ApiError } from "./apiClient";
 
 // Stable client order IDs for exactly-once order submission.
 //
-// Lifecycle of an intent (one per distinct fingerprint, stored in localStorage
-// so it survives reloads and is shared across tabs):
-//   inflight   -> request sent, outcome not yet known
+// Each intent is stored in localStorage under PREFIX + canonical fingerprint:
+//   inflight   -> request sent (or about to be); outcome not yet known
 //   ambiguous  -> response lost or pending; the order may or may not exist
-//   (removed)  -> proven success, or a proven rejection / ID conflict
+//   conflict   -> the engine rejected the ID/payload pairing; never retried
+//   cancelled  -> a modify's cancel is proven (internal marker, not unresolved)
+// A proven rejection or a proven success removes the entry.
 //
-// The engine replays the stored outcome for a repeated ID with an identical
-// payload, so retrying an *ambiguous* intent with the same ID is safe. A fresh
-// user action with an identical payload while an intent is unresolved is
-// refused unless the caller explicitly asks to retry; it is never silently
-// merged with the earlier intent, and it is never silently given a new ID.
+// Safety rules:
+// - Every send holds one cross-tab Web Lock for its whole duration. An
+//   `inflight` entry seen while holding the lock therefore belongs to a tab
+//   that died mid-send, and is treated as unresolved.
+// - Any unresolved entry blocks every new ID in this browser. Only an explicit
+//   retry of that exact entry may send again, and it reuses the stored ID.
+// - Without Web Locks or working storage, nothing is sent (fail closed).
 
 const PREFIX = "bitdx.oi:";
-export const MAX_UNRESOLVED_INTENTS = 50;
+const LEGACY_KEY = "bitdx.pendingOrderIntent";
+const LOCK_NAME = "bitdx-order-intents";
+
+const STORAGE_MSG = "Browser storage is unavailable; the order was not sent.";
+const LOCK_MSG = "Cross-tab order safety is unavailable in this browser; the order was not sent.";
+const LEGACY_MSG =
+  "Order intents saved by an older version could not be read; the order was not sent. Clear site data or contact support.";
 
 export const CLIENT_ORDER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -27,13 +36,13 @@ export function newClientOrderId(): string {
 export const ERR_PENDING = "client_order_pending";
 export const ERR_CONFLICT = "client_order_conflict";
 export const ERR_REJECTED = "order_rejected";
+export const ERR_NOT_OPEN = "order_not_open";
 
 export type SubmitOutcome = "ambiguous" | "rejected" | "conflict";
 
 /**
- * Classifies a failed submission. Only a proven rejection or an ID/payload
- * conflict clears the intent. Everything else keeps it, including any 4xx
- * without a recognised code and any 409 (pending/unknown) response.
+ * Classifies a failed submission. Only a proven rejection clears the intent.
+ * An ID/payload conflict is kept as unresolved. Everything else is ambiguous.
  */
 export function classifySubmitError(err: unknown): SubmitOutcome {
   if (!(err instanceof ApiError)) return "ambiguous";
@@ -44,17 +53,46 @@ export function classifySubmitError(err: unknown): SubmitOutcome {
   return "ambiguous";
 }
 
-export function isAmbiguousSubmitError(err: unknown): boolean {
-  return classifySubmitError(err) === "ambiguous";
+export type IntentKind = "place" | "modify" | "modify-cancel" | "legacy" | "unreadable";
+
+export type UnresolvedIntent = {
+  /** Storage key suffix (the canonical fingerprint). Used for dismissal. */
+  key: string;
+  /** Client order ID (for modify-cancel, the order being cancelled). */
+  id: string;
+  state: "inflight" | "ambiguous" | "conflict";
+  kind: IntentKind;
+  at: number;
+  /** Original payload. Absent for legacy and unreadable entries. */
+  fingerprint?: unknown;
+};
+
+/** True when the intent can be retried from its stored payload. */
+export function isRetryable(i: UnresolvedIntent): boolean {
+  return i.state !== "conflict" && (i.kind === "place" || i.kind === "modify" || i.kind === "modify-cancel");
 }
 
-/** Thrown when an identical intent is unresolved and the caller did not ask to retry. */
+/** Thrown before sending when an unresolved intent blocks this order. */
 export class IntentUnresolvedError extends Error {
   readonly clientOrderId: string;
-  constructor(clientOrderId: string) {
-    super("An identical order is unresolved. Check open orders, or retry the same order explicitly.");
+  readonly intent: UnresolvedIntent;
+  constructor(intent: UnresolvedIntent) {
+    super("An earlier order is unresolved in this browser. Reconcile it before placing another order.");
     this.name = "IntentUnresolvedError";
-    this.clientOrderId = clientOrderId;
+    this.clientOrderId = intent.id;
+    this.intent = intent;
+  }
+}
+
+/**
+ * Thrown when another tab is already sending an order. The send is refused
+ * rather than queued, so a double-submit cannot place a second identical order
+ * after the first succeeds. The user retries once the other send has finished.
+ */
+export class IntentBusyError extends Error {
+  constructor() {
+    super("Another tab is submitting an order. Wait for it to finish, then check open orders.");
+    this.name = "IntentBusyError";
   }
 }
 
@@ -66,66 +104,183 @@ export class IntentStorageError extends Error {
   }
 }
 
-type IntentState = "inflight" | "ambiguous" | "done";
-type Entry = { id: string; state: IntentState; at: number };
+type Entry = {
+  id: string;
+  state: "inflight" | "ambiguous" | "conflict" | "cancelled";
+  kind: IntentKind;
+  at: number;
+  fingerprint?: unknown;
+};
+
+type LockManager = { request: (name: string, ...args: unknown[]) => Promise<unknown> };
+
+const listeners = new Set<() => void>();
+
+function notify(): void {
+  for (const l of listeners) {
+    try {
+      l();
+    } catch {
+      // A failing subscriber must not affect storage writes.
+    }
+  }
+}
 
 function storage(): Storage {
   const ls = globalThis.localStorage;
-  if (!ls) throw new IntentStorageError("Browser storage is unavailable; the order was not sent.");
+  if (!ls) throw new IntentStorageError(STORAGE_MSG);
   return ls;
 }
 
-function readEntry(key: string): Entry | undefined {
-  try {
-    const raw = storage().getItem(PREFIX + key);
-    return raw ? (JSON.parse(raw) as Entry) : undefined;
-  } catch (e) {
-    if (e instanceof IntentStorageError) throw e;
-    throw new IntentStorageError("Could not read order intents; the order was not sent.");
-  }
+function lockManager(): LockManager {
+  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)?.locks;
+  if (!locks?.request) throw new IntentStorageError(LOCK_MSG);
+  return locks;
 }
 
-function unresolvedCount(): number {
+function parseEntry(raw: string): Entry {
+  try {
+    const v = JSON.parse(raw) as Partial<Entry> | null;
+    if (v && typeof v.id === "string" && typeof v.state === "string" && typeof v.kind === "string" && typeof v.at === "number") {
+      return v as Entry;
+    }
+  } catch {
+    // Fall through: unreadable entries are treated as unresolved.
+  }
+  return { id: "", state: "ambiguous", kind: "unreadable", at: 0 };
+}
+
+function readEntry(key: string): Entry | undefined {
+  let raw: string | null;
+  try {
+    raw = storage().getItem(PREFIX + key);
+  } catch (e) {
+    if (e instanceof IntentStorageError) throw e;
+    throw new IntentStorageError(STORAGE_MSG);
+  }
+  return raw === null ? undefined : parseEntry(raw);
+}
+
+function intentKeys(): string[] {
   const ls = storage();
-  let n = 0;
+  const out: string[] = [];
   for (let i = 0; i < ls.length; i++) {
     const k = ls.key(i);
-    if (k && k.startsWith(PREFIX)) n++;
+    if (k && k.startsWith(PREFIX)) out.push(k.slice(PREFIX.length));
   }
-  return n;
+  return out;
 }
 
-function writeEntry(key: string, entry: Entry, isNew: boolean): void {
+function toUnresolved(key: string, e: Entry): UnresolvedIntent {
+  return {
+    key,
+    id: e.id,
+    state: e.state === "cancelled" ? "ambiguous" : e.state,
+    kind: e.kind,
+    at: e.at,
+    fingerprint: e.fingerprint,
+  };
+}
+
+function unresolved(): UnresolvedIntent[] {
+  return intentKeys()
+    .map((key) => ({ key, e: readEntry(key) as Entry }))
+    .filter(({ e }) => e.state !== "cancelled")
+    .map(({ key, e }) => toUnresolved(key, e))
+    .sort((a, b) => a.at - b.at);
+}
+
+function writeEntry(key: string, e: Entry): void {
   try {
-    // Never evict: an unresolved intent may be the only record of an order.
-    if (isNew && unresolvedCount() >= MAX_UNRESOLVED_INTENTS) {
-      throw new IntentStorageError(
-        "Too many unresolved orders are recorded in this browser. Check open orders before placing more.",
-      );
-    }
-    storage().setItem(PREFIX + key, JSON.stringify(entry));
-  } catch (e) {
-    if (e instanceof IntentStorageError) throw e;
+    storage().setItem(PREFIX + key, JSON.stringify(e));
+  } catch (err) {
+    if (err instanceof IntentStorageError) throw err;
     throw new IntentStorageError("Could not record the order intent; the order was not sent.");
   }
+  notify();
 }
 
 function removeEntry(key: string): void {
   try {
     storage().removeItem(PREFIX + key);
   } catch {
-    // Best effort after an outcome is known. A stale entry blocks only an
-    // identical order, and it is never auto-retried.
+    // Best effort. A leftover inflight entry blocks new orders until the user
+    // retries (the engine replays the outcome) or dismisses it. It is never
+    // sent again automatically.
+  }
+  notify();
+}
+
+/** Records a failed send. Keeps the original error if the record cannot be written. */
+function settleFailure(key: string, base: Omit<Entry, "state">, err: unknown): void {
+  const outcome = classifySubmitError(err);
+  try {
+    if (outcome === "rejected") removeEntry(key);
+    else writeEntry(key, { ...base, state: outcome === "conflict" ? "conflict" : "ambiguous" });
+  } catch {
+    // The inflight record stays and blocks, which is the safe default.
   }
 }
 
-// Serialise the read-decide-write step across tabs when the Web Locks API is
-// available. Without it, the synchronous body below still runs without
-// interleaving within one tab.
-async function withLock<T>(key: string, fn: () => Promise<T> | T): Promise<T> {
-  const locks = (globalThis.navigator as { locks?: { request: (n: string, cb: () => Promise<T>) => Promise<T> } } | undefined)?.locks;
-  if (locks?.request) return locks.request(`bitdx-intent:${key}`, async () => fn());
-  return fn();
+/** One-time import of the pre-v2 single-map format. Fails closed on bad data. */
+function migrateLegacy(): void {
+  const ls = storage();
+  const raw = ls.getItem(LEGACY_KEY);
+  if (raw === null) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new IntentStorageError(LEGACY_MSG);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new IntentStorageError(LEGACY_MSG);
+  for (const [fp, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const rec = value as { id?: unknown; at?: unknown } | null;
+    if (!rec || typeof rec.id !== "string") throw new IntentStorageError(LEGACY_MSG);
+    if (ls.getItem(PREFIX + fp) === null) {
+      // Legacy entries have no stored payload, so they can only be dismissed.
+      writeEntry(fp, {
+        id: rec.id,
+        state: "ambiguous",
+        kind: "legacy",
+        at: typeof rec.at === "number" ? rec.at : 0,
+      });
+    }
+  }
+  ls.removeItem(LEGACY_KEY);
+}
+
+/**
+ * Runs `fn` under the cross-tab lock. `failFast` refuses instead of waiting when
+ * another tab holds the lock (a send is in progress there).
+ */
+async function withLock<T>(fn: () => Promise<T> | T, failFast = false): Promise<T> {
+  const locks = lockManager();
+  const run = async (): Promise<T> => {
+    migrateLegacy();
+    return fn();
+  };
+  if (!failFast) return (await locks.request(LOCK_NAME, run)) as T;
+  return (await locks.request(LOCK_NAME, { ifAvailable: true }, (lock: unknown) => {
+    if (!lock) throw new IntentBusyError();
+    return run();
+  })) as T;
+}
+
+/**
+ * Decides whether `key` may send and returns its existing entry (for ID reuse).
+ * Throws when any other unresolved entry exists (global block), or when this
+ * key is unresolved and the caller did not explicitly retry it.
+ * `allow` lists keys the caller handles itself (the cancel/replace pair).
+ */
+function admit(key: string, opts: IntentOptions, allow: string[] = []): Entry | undefined {
+  const others = unresolved().filter((u) => u.key !== key && !allow.includes(u.key));
+  if (others.length > 0) throw new IntentUnresolvedError(others[0]);
+  const own = readEntry(key);
+  if (!own || own.state === "cancelled") return own;
+  const u = toUnresolved(key, own);
+  if (!opts.retry || !isRetryable(u)) throw new IntentUnresolvedError(u);
+  return own;
 }
 
 // canonicalize serialises a payload with sorted keys so that logically equal
@@ -139,17 +294,17 @@ export function canonicalize(value: unknown): string {
 }
 
 export type IntentOptions = {
-  /** Explicit retry of an unresolved identical intent. Reuses its ID. */
+  /** Explicit retry of the unresolved identical intent. Reuses its ID. */
   retry?: boolean;
 };
 
 /**
  * Runs `submit` with a stable client order ID for this fingerprint.
  *
- * - No unresolved entry: a new ID is generated and durably recorded first.
- * - Unresolved entry and no `retry`: throws IntentUnresolvedError, nothing sent.
- * - Unresolved entry with `retry`: the same ID is reused.
- * - Storage full/unavailable: throws IntentStorageError, nothing sent.
+ * - No unresolved entry: a new ID is generated and durably recorded before sending.
+ * - Any unresolved entry, or this one without `retry`: throws IntentUnresolvedError.
+ * - Unresolved entry retried explicitly: the same ID is reused.
+ * - Storage or Web Locks unavailable: throws IntentStorageError, nothing sent.
  */
 export async function submitWithIntent<T>(
   fingerprint: unknown,
@@ -157,47 +312,59 @@ export async function submitWithIntent<T>(
   opts: IntentOptions = {},
 ): Promise<T> {
   const key = canonicalize(fingerprint);
-  const id = await withLock(key, () => {
-    const existing = readEntry(key);
-    if (existing && existing.state !== "done" && !opts.retry) throw new IntentUnresolvedError(existing.id);
-    const next: Entry = { id: existing?.id ?? newClientOrderId(), state: "inflight", at: Date.now() };
-    writeEntry(key, next, !existing);
-    return next.id;
-  });
-  try {
-    const result = await submit(id);
-    removeEntry(key);
-    return result;
-  } catch (err) {
-    const outcome = classifySubmitError(err);
-    if (outcome === "ambiguous") {
-      await withLock(key, () => writeEntry(key, { id, state: "ambiguous", at: Date.now() }, false));
-    } else {
+  const kind: IntentKind = (fingerprint as { kind?: unknown } | null)?.kind === "modify" ? "modify" : "place";
+  return withLock(async () => {
+    const own = admit(key, opts);
+    const id = own?.id || newClientOrderId();
+    const base = { id, kind, at: Date.now(), fingerprint };
+    writeEntry(key, { ...base, state: "inflight" });
+    try {
+      const result = await submit(id);
       removeEntry(key);
+      return result;
+    } catch (err) {
+      settleFailure(key, base, err);
+      throw err;
     }
-    throw err;
-  }
+  }, true);
 }
 
 /** Explicit user dismissal of an unresolved intent (after checking open orders). */
-export function dismissIntent(fingerprint: unknown): void {
-  removeEntry(canonicalize(fingerprint));
+export async function dismissIntent(key: string): Promise<void> {
+  await withLock(() => removeEntry(key));
 }
 
-export function unresolvedIntentCount(): number {
-  return unresolvedCount();
+/** Unresolved intents in this browser, oldest first. Throws IntentStorageError if unreadable. */
+export function listUnresolvedIntents(): UnresolvedIntent[] {
+  migrateLegacy();
+  return unresolved();
+}
+
+/** Subscribes to changes in this tab and in other tabs (via the storage event). */
+export function subscribeIntents(cb: () => void): () => void {
+  listeners.add(cb);
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === null || e.key.startsWith(PREFIX) || e.key === LEGACY_KEY) cb();
+  };
+  globalThis.addEventListener?.("storage", onStorage);
+  return () => {
+    listeners.delete(cb);
+    globalThis.removeEventListener?.("storage", onStorage);
+  };
 }
 
 /**
- * Cancels an order and then places its replacement, without ever cancelling
- * twice or replacing after an uncertain cancel.
+ * Cancels an order and then places its replacement.
  *
- * - The cancel outcome is recorded under its own key. A recorded successful
- *   cancel is never repeated, so a retry skips straight to the replacement.
+ * - A proven cancel is recorded and never repeated, so a retry goes straight
+ *   to the replacement.
  * - An ambiguous cancel stops the flow: no replacement is placed. A retry
- *   re-issues only the cancel; the engine treats a repeated cancel safely.
- * - The replacement is a normal intent, so a lost replacement response is
- *   retried with the same ID instead of creating a second replacement.
+ *   re-issues the cancel.
+ * - `order_not_open` ends the flow with its error. The order is no longer
+ *   resting (possibly filled), so no replacement is placed.
+ * - Whether the replacement is blocked is checked before cancelling, so a
+ *   cancel is never followed by a refused replacement.
+ * - The cancel and the replacement each take the lock separately. Locks never nest.
  */
 export async function cancelAndReplace<T>(
   orderId: string,
@@ -207,32 +374,23 @@ export async function cancelAndReplace<T>(
   opts: IntentOptions = {},
 ): Promise<T> {
   const cancelKey = canonicalize({ kind: "modify-cancel", orderId });
-  const needsCancel = await withLock(cancelKey, () => {
-    const rec = readEntry(cancelKey);
-    if (rec?.state === "done") return false;
-    if (rec && !opts.retry) throw new IntentUnresolvedError(orderId);
-    writeEntry(cancelKey, { id: orderId, state: "inflight", at: Date.now() }, !rec);
-    return true;
-  });
-  if (needsCancel) {
+  const replaceKey = canonicalize(replaceFingerprint);
+  await withLock(async () => {
+    const own = admit(cancelKey, opts, [replaceKey]);
+    if (own?.state === "cancelled") return;
+    admit(replaceKey, opts, [cancelKey]);
+    const base = { id: orderId, kind: "modify-cancel" as const, at: Date.now(), fingerprint: replaceFingerprint };
+    writeEntry(cancelKey, { ...base, state: "inflight" });
     try {
       await cancel();
     } catch (err) {
-      if (classifySubmitError(err) === "ambiguous") {
-        await withLock(cancelKey, () => writeEntry(cancelKey, { id: orderId, state: "ambiguous", at: Date.now() }, false));
-      } else {
-        removeEntry(cancelKey);
-      }
+      if (err instanceof ApiError && err.code === ERR_NOT_OPEN) removeEntry(cancelKey);
+      else settleFailure(cancelKey, base, err);
       throw err;
     }
-    await withLock(cancelKey, () => writeEntry(cancelKey, { id: orderId, state: "done", at: Date.now() }, false));
-  }
-  try {
-    const result = await submitWithIntent(replaceFingerprint, replace, opts);
-    removeEntry(cancelKey);
-    return result;
-  } catch (err) {
-    if (classifySubmitError(err) !== "ambiguous") removeEntry(cancelKey);
-    throw err;
-  }
+    writeEntry(cancelKey, { ...base, state: "cancelled" });
+  });
+  const result = await submitWithIntent(replaceFingerprint, replace, opts);
+  await withLock(() => removeEntry(cancelKey));
+  return result;
 }
