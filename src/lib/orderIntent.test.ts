@@ -104,6 +104,26 @@ describe("submitWithIntent", () => {
     expect(seen[0]).not.toBe(seen[1]);
   });
 
+  it("keeps an earlier unresolved intent when a later retry is rejected", async () => {
+    const { lib, api } = await tab();
+    const seen: string[] = [];
+    await expect(lib.submitWithIntent(FP, async (id) => { seen.push(id); throw new api.ApiError(0, "lost"); })).rejects.toBeInstanceOf(api.ApiError);
+    // The retry is rejected, but that does not prove the first submission failed.
+    await expect(lib.submitWithIntent(FP, async (id) => { seen.push(id); throw new api.ApiError(400, "x", undefined, "order_rejected"); }, { retry: true })).rejects.toBeInstanceOf(api.ApiError);
+    const left = lib.listUnresolvedIntents();
+    expect(left).toHaveLength(1);
+    expect(left[0].id).toBe(seen[0]);
+    // Still blocked: a new ID cannot bypass the unresolved first attempt.
+    await expect(lib.submitWithIntent(FP, async () => "ok")).rejects.toBeInstanceOf(lib.IntentUnresolvedError);
+  });
+
+  it("keeps the intent when a pending first attempt is followed by a conflict", async () => {
+    const { lib, api } = await tab();
+    await expect(lib.submitWithIntent(FP, async () => { throw new api.ApiError(503, "p", undefined, "client_order_pending"); })).rejects.toBeInstanceOf(api.ApiError);
+    await expect(lib.submitWithIntent(FP, async () => { throw new api.ApiError(409, "c", undefined, "client_order_conflict"); }, { retry: true })).rejects.toBeInstanceOf(api.ApiError);
+    expect(lib.listUnresolvedIntents()[0].state).toBe("conflict");
+  });
+
   it("keeps a conflict and blocks it: it is never retryable and blocks other orders", async () => {
     const { lib, api } = await tab();
     await expect(lib.submitWithIntent(FP, async () => { throw new api.ApiError(409, "c", undefined, "client_order_conflict"); })).rejects.toBeInstanceOf(api.ApiError);

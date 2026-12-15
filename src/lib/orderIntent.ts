@@ -213,11 +213,16 @@ function removeEntry(key: string): void {
   notify();
 }
 
-/** Records a failed send. Keeps the original error if the record cannot be written. */
-function settleFailure(key: string, base: Omit<Entry, "state">, err: unknown): void {
+/**
+ * Records a failed send. Keeps the original error if the record cannot be written.
+ * A proven rejection clears the intent only when this was the first send for it.
+ * If an earlier send already left an unresolved record, that record describes
+ * the original submission, which a later rejection does not prove. It is kept.
+ */
+function settleFailure(key: string, base: Omit<Entry, "state">, err: unknown, priorUnresolved: boolean): void {
   const outcome = classifySubmitError(err);
   try {
-    if (outcome === "rejected") removeEntry(key);
+    if (outcome === "rejected" && !priorUnresolved) removeEntry(key);
     else writeEntry(key, { ...base, state: outcome === "conflict" ? "conflict" : "ambiguous" });
   } catch {
     // The inflight record stays and blocks, which is the safe default.
@@ -325,7 +330,7 @@ export async function submitWithIntent<T>(
       removeEntry(key);
       return result;
     } catch (err) {
-      settleFailure(key, base, err);
+      settleFailure(key, base, err, own !== undefined && own.state !== "cancelled");
       throw err;
     }
   }, true);
