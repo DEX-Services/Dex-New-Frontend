@@ -161,12 +161,27 @@ describe("submitWithIntent", () => {
     spy.mockRestore();
   });
 
-  it("dismissal removes the unresolved intent so a new order can be sent", async () => {
+  it("dismissal keeps an audit record, does not claim the order was cancelled, and unblocks new orders", async () => {
     const { lib, api } = await tab();
     await expect(lib.submitWithIntent(FP, async () => { throw new api.ApiError(0, "lost"); })).rejects.toBeInstanceOf(api.ApiError);
-    const key = lib.listUnresolvedIntents()[0].key;
-    await lib.dismissIntent(key);
+    const [intent] = lib.listUnresolvedIntents();
+    await lib.dismissIntent(intent.key);
+    const audit = lib.listDismissedIntents();
+    expect(audit).toEqual([
+      expect.objectContaining({ id: intent.id, key: intent.key, state: "ambiguous", note: expect.stringContaining("NOT confirmed") }),
+    ]);
     await expect(lib.submitWithIntent(FP, async () => "ok")).resolves.toBe("ok");
+  });
+
+  it("keeps the unresolved entry when the audit record cannot be written (fail closed)", async () => {
+    const { lib, api } = await tab();
+    await expect(lib.submitWithIntent(FP, async () => { throw new api.ApiError(0, "lost"); })).rejects.toBeInstanceOf(api.ApiError);
+    const [intent] = lib.listUnresolvedIntents();
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+    await expect(lib.dismissIntent(intent.key)).rejects.toBeInstanceOf(lib.IntentStorageError);
+    spy.mockRestore();
+    expect(lib.listUnresolvedIntents()).toEqual([expect.objectContaining({ id: intent.id })]);
+    expect(lib.listDismissedIntents()).toEqual([]);
   });
 
   it("imports a legacy unresolved map as dismiss-only entries", async () => {
@@ -185,6 +200,60 @@ describe("submitWithIntent", () => {
     await expect(lib.submitWithIntent(FP, submit)).rejects.toBeInstanceOf(lib.IntentStorageError);
     expect(submit).not.toHaveBeenCalled();
     expect(localStorage.getItem("bitdx.pendingOrderIntent")).toBe("{not json");
+  });
+});
+
+/** A separate browser profile: its own localStorage and its own lock manager. */
+function makeContext(opts: { locks: boolean }) {
+  const data = new Map<string, string>();
+  const store = {
+    getItem: (k: string) => (data.has(k) ? (data.get(k) as string) : null),
+    setItem: (k: string, v: string) => void data.set(k, String(v)),
+    removeItem: (k: string) => void data.delete(k),
+    clear: () => data.clear(),
+    key: (i: number) => Array.from(data.keys())[i] ?? null,
+    get length() {
+      return data.size;
+    },
+  };
+  return {
+    enter: () => {
+      vi.stubGlobal("localStorage", store);
+      vi.stubGlobal("navigator", opts.locks ? { locks: makeLocks() } : {});
+    },
+  };
+}
+
+describe("separate browser contexts", () => {
+  it("a second profile does not see the first profile's unresolved intent (limitation: server must dedupe)", async () => {
+    const a = makeContext({ locks: true });
+    const b = makeContext({ locks: true });
+    a.enter();
+    const tabA = await tab();
+    await expect(tabA.lib.submitWithIntent(FP, async () => { throw new tabA.api.ApiError(0, "lost"); })).rejects.toBeInstanceOf(tabA.api.ApiError);
+    b.enter();
+    const tabB = await tab();
+    expect(tabB.lib.listUnresolvedIntents()).toEqual([]);
+    await expect(tabB.lib.submitWithIntent(FP, async () => "ok")).resolves.toBe("ok");
+  });
+
+  it("a profile without Web Locks fails closed and sends nothing, even with an empty store", async () => {
+    makeContext({ locks: false }).enter();
+    const { lib } = await tab();
+    const submit = vi.fn(async () => "ok");
+    await expect(lib.submitWithIntent(FP, submit)).rejects.toBeInstanceOf(lib.IntentStorageError);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("a profile without Web Locks cannot dismiss an intent as a bypass", async () => {
+    makeContext({ locks: true }).enter();
+    const tabA = await tab();
+    await expect(tabA.lib.submitWithIntent(FP, async () => { throw new tabA.api.ApiError(0, "lost"); })).rejects.toBeInstanceOf(tabA.api.ApiError);
+    const [intent] = tabA.lib.listUnresolvedIntents();
+    vi.stubGlobal("navigator", {});
+    const tabB = await tab();
+    await expect(tabB.lib.dismissIntent(intent.key)).rejects.toBeInstanceOf(tabB.lib.IntentStorageError);
+    expect(tabB.lib.listUnresolvedIntents()).toEqual([expect.objectContaining({ key: intent.key })]);
   });
 });
 

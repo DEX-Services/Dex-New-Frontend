@@ -20,6 +20,8 @@ export function UnresolvedOrdersBanner({ orders }: { orders: Orders }) {
   const { unresolved, unresolvedError, retryUnresolved, dismissUnresolved } = orders;
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [dismissing, setDismissing] = useState<string | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
 
   if (unresolvedError) {
     return (
@@ -68,14 +70,44 @@ export function UnresolvedOrdersBanner({ orders }: { orders: Orders }) {
               type="button"
               className="underline disabled:opacity-50"
               disabled={busy !== null}
+              aria-expanded={dismissing === u.key}
               onClick={() => {
-                if (window.confirm("Dismiss only after checking open orders and positions. Dismissing does not cancel anything. Continue?")) {
-                  run(u.key, () => dismissUnresolved(u));
-                }
+                setDismissing(dismissing === u.key ? null : u.key);
+                setAcknowledged(false);
               }}
             >
-              Dismiss
+              Dismiss…
             </button>
+            {dismissing === u.key && (
+              <div className="basis-full rounded border border-destructive/40 p-2 space-y-2">
+                <p>
+                  Dismissing removes only this browser&apos;s blocking record. It does <strong>not</strong> cancel
+                  order <span className="font-mono">{u.id || "(no id)"}</span>, and it does not confirm whether the
+                  order was placed or filled. A local audit copy is kept.
+                </p>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={acknowledged}
+                    onChange={(e) => setAcknowledged(e.target.checked)}
+                  />
+                  I have checked open orders and positions for this order.
+                </label>
+                <button
+                  type="button"
+                  className="underline disabled:opacity-50"
+                  disabled={!acknowledged || busy !== null}
+                  onClick={() =>
+                    run(u.key, async () => {
+                      await dismissUnresolved(u);
+                      setDismissing(null);
+                    })
+                  }
+                >
+                  Remove local record (order not cancelled)
+                </button>
+              </div>
+            )}
           </div>
         );
       })}

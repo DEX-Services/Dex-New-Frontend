@@ -18,6 +18,8 @@ import { ApiError } from "./apiClient";
 // - Without Web Locks or working storage, nothing is sent (fail closed).
 
 const PREFIX = "bitdx.oi:";
+// Not a PREFIX match: "bitdx.oi-audit:" does not start with "bitdx.oi:".
+const AUDIT_PREFIX = "bitdx.oi-audit:";
 const LEGACY_KEY = "bitdx.pendingOrderIntent";
 const LOCK_NAME = "bitdx-order-intents";
 
@@ -329,9 +331,44 @@ export async function submitWithIntent<T>(
   }, true);
 }
 
-/** Explicit user dismissal of an unresolved intent (after checking open orders). */
+/**
+ * Explicit user dismissal of an unresolved intent. This only removes this
+ * browser's blocking record. It does NOT cancel the order or prove its outcome.
+ * Before the record is removed, an audit copy is written under AUDIT_PREFIX so
+ * the client order ID and payload can still be reconciled later. If the audit
+ * write fails, the entry is kept and dismissal throws (fail closed).
+ */
 export async function dismissIntent(key: string): Promise<void> {
-  await withLock(() => removeEntry(key));
+  await withLock(() => {
+    const e = readEntry(key);
+    if (!e) return;
+    const dismissedAt = Date.now();
+    try {
+      storage().setItem(
+        `${AUDIT_PREFIX}${dismissedAt}:${key}`,
+        JSON.stringify({ ...e, key, dismissedAt, note: "dismissed locally; order outcome NOT confirmed" }),
+      );
+    } catch {
+      throw new IntentStorageError("Could not save the dismissal audit record; the unresolved order was kept.");
+    }
+    removeEntry(key);
+  });
+}
+
+/** Audit records of dismissed intents in this browser, newest first. */
+export function listDismissedIntents(): Array<Record<string, unknown>> {
+  const ls = storage();
+  const out: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < ls.length; i++) {
+    const k = ls.key(i);
+    if (!k || !k.startsWith(AUDIT_PREFIX)) continue;
+    try {
+      out.push(JSON.parse(ls.getItem(k) ?? "null") as Record<string, unknown>);
+    } catch {
+      // Unreadable audit records are skipped; they never block orders.
+    }
+  }
+  return out.sort((a, b) => Number(b.dismissedAt) - Number(a.dismissedAt));
 }
 
 /** Unresolved intents in this browser, oldest first. Throws IntentStorageError if unreadable. */
